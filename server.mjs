@@ -139,22 +139,25 @@ async function handleApi(req, res, url) {
 
   if (pathname === '/api/bootstrap' && req.method === 'GET') {
     const { date } = salonTime();
+    const year = Number(date.slice(0, 4)), month = Number(date.slice(5, 7));
     const weekStart = mondayOf(date);
     const weekEnd = addDays(weekStart, 6);
-    const [services, payments, today, week, summary] = await Promise.all([
+    const [services, payments, today, week, summary, monthRevenue] = await Promise.all([
       pool.query('SELECT id, name FROM services WHERE active = TRUE ORDER BY name'),
       pool.query('SELECT id, name FROM payment_modes WHERE active = TRUE ORDER BY name'),
       pool.query('SELECT id, entry_date, entry_time, client_name, service_name, payment_name, amount FROM entries WHERE entry_date = $1 ORDER BY entry_time DESC', [date]),
       pool.query('SELECT entry_date, SUM(amount)::bigint AS total FROM entries WHERE entry_date BETWEEN $1 AND $2 GROUP BY entry_date', [weekStart, weekEnd]),
       pool.query('SELECT payment_name, SUM(amount)::bigint AS total FROM entries WHERE entry_date = $1 GROUP BY payment_name', [date]),
+      pool.query('SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM entries WHERE entry_year = $1 AND entry_month = $2', [year, month]),
     ]);
     const rows = today.rows.map(row => ({ id: row.id, entryDate: String(row.entry_date), entryTime: String(row.entry_time).slice(0, 5), client: row.client_name, service: row.service_name, paymentMethod: row.payment_name, amount: Number(row.amount) }));
     const weekMap = new Map(week.rows.map(r => [String(r.entry_date), Number(r.total)]));
     const days = Array.from({ length: 7 }, (_, i) => { const d = addDays(weekStart, i); return { date: d, total: weekMap.get(d) || 0 }; });
     const total = rows.reduce((sum, row) => sum + row.amount, 0);
+    const monthlyTotal = Number(monthRevenue.rows[0].total);
     const summaryMap = new Map(summary.rows.map(r => [r.payment_name, Number(r.total)]));
     return sendJson(res, 200, {
-      date, services: services.rows, payments: payments.rows, today: rows, week: days, total, count: rows.length,
+      date, services: services.rows, payments: payments.rows, today: rows, week: days, total, monthlyTotal, count: rows.length,
       summary: payments.rows.map(p => ({ name: p.name, total: summaryMap.get(p.name) || 0 }))
     });
   }
@@ -182,15 +185,22 @@ async function handleApi(req, res, url) {
     );
     return sendJson(res, 201, { id: result.rows[0].id });
   }
+  const removeEntry = pathname.match(/^\/api\/entries\/(\d+)$/);
+  if (removeEntry && req.method === 'DELETE') {
+    if (!sameOrigin(req)) return sendJson(res, 403, { error: 'Origine de requête refusée.' });
+    const result = await pool.query('DELETE FROM entries WHERE id = $1 RETURNING id', [removeEntry[1]]);
+    if (!result.rowCount) return sendJson(res, 404, { error: 'Cette prestation est introuvable ou déjà supprimée.' });
+    return sendJson(res, 200, { ok: true });
+  }
   if (pathname === '/api/archive' && req.method === 'GET') {
     const filter = buildArchiveWhere(url);
     const [count, rows] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS count FROM entries WHERE ${filter.where}`, filter.values),
-      pool.query(`SELECT entry_date, entry_time, client_name, service_name, payment_name, amount FROM entries WHERE ${filter.where} ORDER BY entry_date DESC, entry_time DESC`, filter.values),
+      pool.query(`SELECT id, entry_date, entry_time, client_name, service_name, payment_name, amount FROM entries WHERE ${filter.where} ORDER BY entry_date DESC, entry_time DESC`, filter.values),
     ]);
     return sendJson(res, 200, {
       total: count.rows[0].count,
-      entries: rows.rows.map(r => ({ entryDate: String(r.entry_date), entryTime: String(r.entry_time).slice(0, 5), client: r.client_name, service: r.service_name, paymentMethod: r.payment_name, amount: Number(r.amount) }))
+      entries: rows.rows.map(r => ({ id: r.id, entryDate: String(r.entry_date), entryTime: String(r.entry_time).slice(0, 5), client: r.client_name, service: r.service_name, paymentMethod: r.payment_name, amount: Number(r.amount) }))
     });
   }
   if (pathname === '/api/archive-export' && req.method === 'GET') {
@@ -209,10 +219,11 @@ async function handleApi(req, res, url) {
     if (!found.rowCount) found = await pool.query('INSERT INTO services (name) VALUES ($1) RETURNING id, name', [name]);
     return sendJson(res, 201, { service: found.rows[0] });
   }
-  const removeService = pathname.match(/^\/api\/services\/(\d+)$/);
-  if (removeService && req.method === 'DELETE') {
+  const removeService = pathname.match(/^\/api\/services\/(\d+)(?:\/remove)?$/);
+  if (removeService && (req.method === 'DELETE' || (req.method === 'POST' && pathname.endsWith('/remove')))) {
     if (!sameOrigin(req)) return sendJson(res, 403, { error: 'Origine de requête refusée.' });
-    await pool.query('UPDATE services SET active = FALSE WHERE id = $1', [removeService[1]]);
+    const result = await pool.query('UPDATE services SET active = FALSE WHERE id = $1 AND active = TRUE RETURNING id', [removeService[1]]);
+    if (!result.rowCount) return sendJson(res, 404, { error: 'Cette prestation est introuvable ou déjà retirée.' });
     return sendJson(res, 200, { ok: true });
   }
   if (pathname === '/api/payment-modes' && req.method === 'POST') {
@@ -246,7 +257,8 @@ const server = http.createServer(async (req, res) => {
     const info = await stat(file);
     if (!info.isFile()) return sendText(res, 404, 'Page introuvable.');
     const content = await readFile(file);
-    res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream', 'Cache-Control': path.extname(file) === '.html' ? 'no-store' : 'public, max-age=3600' });
+    const extension = path.extname(file);
+    res.writeHead(200, { 'Content-Type': mime[extension] || 'application/octet-stream', 'Cache-Control': ['.html', '.js', '.json'].includes(extension) ? 'no-store' : 'public, max-age=3600' });
     res.end(req.method === 'HEAD' ? undefined : content);
   } catch (error) {
     if (res.headersSent) return res.end();
